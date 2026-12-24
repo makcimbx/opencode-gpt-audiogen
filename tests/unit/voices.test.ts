@@ -35,7 +35,12 @@ describe("searchVoices", () => {
 
   test("matches word beginnings but not the middle of a word", () => {
     expect(searchVoices(voices, "narrat").map((voice) => voice.voice_id)).toEqual(["voice_vc_2"])
-    expect(searchVoices(voices, "old")).toEqual([])
+    expect(searchVoices(voices, "aritone")).toEqual([])
+  })
+
+  test("matches short words only as whole words", () => {
+    expect(searchVoices(voices, "he").map((voice) => voice.voice_id)).toEqual(["voice_vc_2"])
+    expect(searchVoices(voices, "she").map((voice) => voice.voice_id)).toEqual(["voice_vc_1"])
   })
 
   test("returns every voice for an empty query", () => {

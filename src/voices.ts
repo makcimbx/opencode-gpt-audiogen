@@ -28,13 +28,18 @@ function words(text: string): string[] {
 }
 
 // A query word matches the start of a description word, so 'narrat' finds both 'narrator' and 'narration'.
+// Short words must match whole, otherwise 'he' would find 'her' and 'man' would find 'manner'.
+function matches(entry: string, word: string): boolean {
+  return word.length <= 3 ? entry === word : entry.startsWith(word)
+}
+
 export function searchVoices(voices: Voice[], query: string): Voice[] {
   const wanted = [...new Set(words(query))]
   if (wanted.length === 0) return voices
   return voices
     .map((voice) => {
       const present = words(voice.description)
-      return { voice, score: wanted.filter((word) => present.some((entry) => entry.startsWith(word))).length }
+      return { voice, score: wanted.filter((word) => present.some((entry) => matches(entry, word))).length }
     })
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score)
