@@ -1,0 +1,73 @@
+{
+  "name": "@makcimbx/opencode-gpt-audiogen",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that generates sound effects, ambience, music and speech with ChatGPT Sound through Codex OAuth or OmniRoute.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome ci .",
+    "fix": "biome check --write .",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && bun build ./src/index.ts --outdir ./dist --target node --format esm --packages external",
+    "test": "bun test tests/unit",
+    "test:e2e": "bun test tests/e2e"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-ai",
+    "openai",
+    "audio-generation",
+    "sound-effects",
+    "text-to-speech",
+    "chatgpt",
+    "chatgpt-oauth",
+    "codex",
+    "omniroute",
+    "plugin"
+  ],
+  "author": "makcimbx",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/makcimbx/opencode-gpt-audiogen.git"
+  },
+  "homepage": "https://github.com/makcimbx/opencode-gpt-audiogen#readme",
+  "bugs": {
+    "url": "https://github.com/makcimbx/opencode-gpt-audiogen/issues"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "npm",
+      "version": ">=11.10.0"
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode/plugin": "^2.5.1",
+    "@tsconfig/node22": "^22.0.8",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "xdg-basedir": "^5.1.0",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "zod": "$zod"
+  }
+}

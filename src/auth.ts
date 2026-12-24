@@ -1,0 +1,259 @@
+import { Buffer } from "node:buffer"
+import * as fs from "node:fs/promises"
+import * as os from "node:os"
+import * as path from "node:path"
+import { xdgConfig, xdgData } from "xdg-basedir"
+import type { AudioProvider, AudioProviderMode, OmniRouteAuth, OpenAIAuth } from "./types"
+import { loadAuthData, loadOpenAIAuth as loadV1Auth } from "./v1-auth"
+
+export class UnsupportedSignIn extends Error {}
+
+const DEFAULT_OMNIROUTE_BASE_URL = "http://localhost:20128/v1"
+
+export type OmniRouteSettings = { key?: string; baseURL?: string }
+
+// V2 exposes resolved credentials through the plugin context instead of auth.json.
+export type AuthSources = {
+  openai?: () => Promise<OpenAIAuth | undefined>
+  omniroute?: () => Promise<OmniRouteSettings | undefined>
+}
+
+// Legacy OpenCode/MCP fallback: OPENCODE_AUTH_CONTENT overrides $XDG_DATA_HOME/opencode/auth.json.
+function authFile() {
+  const dataHome = process.env.XDG_DATA_HOME ?? xdgData
+  return dataHome ? path.join(dataHome, "opencode", "auth.json") : undefined
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function stripJsonComments(input: string): string {
+  let output = ""
+  let inString = false
+  let quote = ""
+  let escaped = false
+
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i]
+    const next = input[i + 1]
+
+    if (inString) {
+      output += char
+      if (escaped) {
+        escaped = false
+      } else if (char === "\\") {
+        escaped = true
+      } else if (char === quote) {
+        inString = false
+      }
+      continue
+    }
+
+    if (char === '"' || char === "'") {
+      inString = true
+      quote = char
+      output += char
+      continue
+    }
+
+    if (char === "/" && next === "/") {
+      while (i < input.length && input[i] !== "\n") i++
+      output += "\n"
+      continue
+    }
+
+    if (char === "/" && next === "*") {
+      i += 2
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++
+      i++
+      continue
+    }
+
+    output += char
+  }
+
+  return output
+}
+
+function parseJsonc(raw: string): Record<string, unknown> {
+  return JSON.parse(stripJsonComments(raw).replace(/,\s*([}\]])/g, "$1")) as Record<string, unknown>
+}
+
+async function loadOpenCodeConfig(): Promise<Record<string, unknown> | undefined> {
+  const configHome = process.env.XDG_CONFIG_HOME ?? xdgConfig
+  if (!configHome) return undefined
+
+  for (const fileName of ["opencode.jsonc", "opencode.json"]) {
+    try {
+      const raw = await fs.readFile(path.join(configHome, "opencode", fileName), "utf-8")
+      return parseJsonc(raw)
+    } catch {
+      // Try the next supported config filename.
+    }
+  }
+
+  return undefined
+}
+
+function getStandardOmniRouteOptions(config: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const providers = isRecord(config?.providers) ? config.providers : undefined
+  const native = isRecord(providers?.omniroute) ? providers.omniroute : undefined
+  if (isRecord(native?.settings)) return native.settings
+  const provider = isRecord(config?.provider) ? config.provider : undefined
+  const omniroute = isRecord(provider?.omniroute) ? provider.omniroute : undefined
+  return isRecord(omniroute?.options) ? omniroute.options : undefined
+}
+
+function hasOmniRouteMarker(value: unknown): boolean {
+  if (typeof value === "string") return value.toLowerCase().includes("omniroute")
+  if (Array.isArray(value)) return value.some(hasOmniRouteMarker)
+  if (!isRecord(value)) return false
+  return Object.entries(value).some(
+    ([key, entry]) => key.toLowerCase().includes("omniroute") || hasOmniRouteMarker(entry),
+  )
+}
+
+function getOmniRouteWrapperOptions(config: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const plugins = Array.isArray(config?.plugins) ? config.plugins : config?.plugin
+  if (!Array.isArray(plugins)) return undefined
+
+  for (const plugin of plugins) {
+    if (!hasOmniRouteMarker(plugin)) continue
+
+    if (Array.isArray(plugin)) {
+      for (const entry of plugin) {
+        if (isRecord(entry) && (entry.providerId === "omniroute" || entry.baseURL || entry.apiKey)) return entry
+        if (isRecord(entry) && isRecord(entry.options)) return entry.options
+      }
+    }
+
+    if (isRecord(plugin)) {
+      if (isRecord(plugin.options)) return plugin.options
+      if (plugin.providerId === "omniroute" || plugin.baseURL || plugin.apiKey) return plugin
+    }
+  }
+
+  return undefined
+}
+
+function getOmniRouteApiKeyFromAuth(data: Record<string, unknown> | undefined): string | undefined {
+  const entry = isRecord(data?.omniroute) ? data.omniroute : undefined
+  if (entry?.type !== "api") return undefined
+  return stringValue(entry.key) ?? stringValue(entry.apiKey) ?? stringValue(entry.access) ?? stringValue(entry.token)
+}
+
+export function normalizeOmniRouteBaseURL(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "")
+  if (!trimmed) throw new Error("OmniRoute base URL is empty")
+
+  const url = new URL(trimmed)
+  let pathname = url.pathname.replace(/\/+$/, "")
+  pathname = pathname.replace(/\/audio\/generations$/i, "")
+  while (/\/v1\/v1$/i.test(pathname)) pathname = pathname.replace(/\/v1\/v1$/i, "/v1")
+  if (!/\/v1$/i.test(pathname)) pathname = `${pathname}/v1`
+  url.pathname = pathname
+  url.search = ""
+  url.hash = ""
+  return url.toString().replace(/\/+$/, "")
+}
+
+// Codex CLI keeps its ChatGPT login in $CODEX_HOME/auth.json (default ~/.codex).
+async function loadCodexCliAuth(): Promise<OpenAIAuth | undefined> {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex")
+  const data = JSON.parse(await fs.readFile(path.join(codexHome, "auth.json"), "utf-8")) as Record<string, unknown>
+  const tokens = isRecord(data.tokens) ? data.tokens : undefined
+  const access = stringValue(tokens?.access_token)
+  if (!access) return undefined
+  const accountId = stringValue(tokens?.account_id)
+  return { type: "oauth", access, ...(accountId ? { accountId } : {}) }
+}
+
+// ChatGPT access tokens are JWTs that only OpenCode and Codex CLI refresh, and only while they run,
+// so a stale copy is skipped instead of being sent to the backend to fail with 401.
+function isExpiredJwt(token: string): boolean {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf-8")) as {
+      exp?: unknown
+    }
+    return typeof payload.exp === "number" && payload.exp * 1000 <= Date.now()
+  } catch {
+    return false
+  }
+}
+
+// OpenCode's login wins over Codex CLI's; an expired token from either source is ignored.
+export async function loadOpenAIAuth(): Promise<OpenAIAuth | undefined> {
+  const auth = await loadV1Auth(process.env.OPENCODE_AUTH_CONTENT, authFile())
+  if (auth && !isExpiredJwt(auth.access)) return auth
+  const cli = await loadCodexCliAuth().catch(() => undefined)
+  return cli && !isExpiredJwt(cli.access) ? cli : undefined
+}
+
+export async function loadOmniRouteAuth(source?: AuthSources["omniroute"]): Promise<OmniRouteAuth | undefined> {
+  const resolved = await source?.().catch(() => undefined)
+  const authData = await loadAuthData(process.env.OPENCODE_AUTH_CONTENT, authFile()).catch(() => undefined)
+  const config = await loadOpenCodeConfig()
+  const standardOptions = getStandardOmniRouteOptions(config)
+  const wrapperOptions = getOmniRouteWrapperOptions(config)
+
+  // Empty env values count as unset: Claude Code passes unconfigured plugin options to the MCP server as "".
+  const key =
+    stringValue(process.env.GPT_AUDIOGEN_OMNIROUTE_API_KEY) ??
+    stringValue(resolved?.key) ??
+    getOmniRouteApiKeyFromAuth(authData) ??
+    stringValue(standardOptions?.apiKey) ??
+    stringValue(wrapperOptions?.apiKey)
+  if (!key) return undefined
+
+  const baseURL = normalizeOmniRouteBaseURL(
+    stringValue(process.env.GPT_AUDIOGEN_OMNIROUTE_BASE_URL) ??
+      stringValue(resolved?.baseURL) ??
+      stringValue(standardOptions?.baseURL) ??
+      stringValue(wrapperOptions?.baseURL) ??
+      DEFAULT_OMNIROUTE_BASE_URL,
+  )
+
+  return { type: "api", key, baseURL }
+}
+
+function getAudioProviderMode(): AudioProviderMode {
+  const mode = process.env.GPT_AUDIOGEN_AUTH_PROVIDER ?? "auto"
+  if (mode === "auto" || mode === "codex" || mode === "omniroute") return mode
+  throw new Error("Invalid GPT_AUDIOGEN_AUTH_PROVIDER. Expected one of: auto, codex, omniroute.")
+}
+
+export async function resolveAudioProvider(sources: AuthSources = {}): Promise<AudioProvider> {
+  const mode = getAudioProviderMode()
+  let unsupported: UnsupportedSignIn | undefined
+
+  if (mode === "auto" || mode === "codex") {
+    const openai = await (sources.openai ?? loadOpenAIAuth)().catch((error) => {
+      if (mode !== "auto" || !(error instanceof UnsupportedSignIn)) throw error
+      unsupported = error
+    })
+    if (openai) return { kind: "codex", auth: openai }
+    if (mode === "codex") {
+      throw new Error(
+        "Codex provider requested, but no unexpired ChatGPT OAuth credentials were found in OpenCode or Codex CLI auth.",
+      )
+    }
+  }
+
+  const omniroute = await loadOmniRouteAuth(sources.omniroute)
+  if (omniroute) return { kind: "omniroute", auth: omniroute }
+  if (mode === "omniroute") {
+    throw new Error("OmniRoute provider requested, but OmniRoute API credentials are not configured.")
+  }
+
+  throw (
+    unsupported ??
+    new Error(
+      "OpenAI ChatGPT OAuth credentials not configured. Sign in with Codex or configure OmniRoute API credentials.",
+    )
+  )
+}
