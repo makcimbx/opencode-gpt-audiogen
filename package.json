@@ -1,6 +1,6 @@
 {
   "name": "@makcimbx/opencode-gpt-audiogen",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenCode plugin that generates sound effects, ambience, music and speech with ChatGPT Sound through Codex OAuth or OmniRoute.",
   "type": "module",
   "main": "./dist/index.js",
