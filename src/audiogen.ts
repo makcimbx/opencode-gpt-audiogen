@@ -20,7 +20,9 @@ const schema = z
     out: z
       .string()
       .regex(/\.wav$/i, { error: "out must be a path ending in .wav" })
-      .describe("Output file path ending in `.wav`, relative to the project directory unless absolute."),
+      .describe(
+        "Output file path ending in `.wav`, relative to the project directory unless absolute. An existing file is kept, and the new clip gets a suffix such as `-v2`.",
+      ),
     seconds: z
       .number()
       .min(0.1)
@@ -73,9 +75,7 @@ async function generate(provider: AudioProvider, request: AudioRequest, signal?:
       : await generateViaOmniRoute(provider.auth, request, combined)
   } catch (error) {
     if (!timeout.aborted || signal?.aborted) throw error
-    throw new Error(
-      `No clip arrived within ${TIMEOUT_MS / 1000} seconds. It may still have been generated and counted against the plan limits.`,
-    )
+    throw new Error(`No clip arrived within ${TIMEOUT_MS / 1000} seconds. It may still have been generated.`)
   }
 }
 
@@ -83,15 +83,14 @@ export function createAudiogenTool(sources: (directory: string) => AuthSources =
   return {
     name: "gpt_audiogen",
     description: [
-      "Generate an audio clip with ChatGPT Sound, directly or through OmniRoute.",
-      "Use for sound effects, ambience, instrumental music and speech.",
+      "Generate an audio clip with ChatGPT Sound: a sound effect, ambience, instrumental music or speech.",
+      "Use it when the user asks for a sound or the task needs one, such as effects for a game, background audio for a video, or a voice line.",
       "It does not make songs with lyrics or singing, imitate named artists, clone real voices, or edit existing recordings.",
       "For speech, first pick a voice with gpt_audio_voices, then pass the words in `transcript` and the ID in `voice`.",
-      "Each call makes one clip and counts against the user's plan limits. For several sounds, call it once per sound.",
-      "If a call fails, do not repeat it on your own: report the error and ask the user, because the clip may already have been counted.",
-      "Uses ChatGPT OAuth by default and falls back to OmniRoute when unavailable.",
-      "Always saves a WAV and never overwrites a file; convert the saved file, for example with ffmpeg, if the user needs MP3 or OGG.",
-      "Returns the absolute path, the duration and any remarks from Sound. You cannot hear the clip, so ask the user to check it.",
+      "Each call makes one clip. For several sounds, call it once per sound.",
+      "If an argument is rejected, fix it and call again. If the generation itself fails, report the error and let the user decide whether to try again.",
+      "Always saves a WAV; convert the saved file, for example with ffmpeg, if the user needs MP3 or OGG.",
+      "Returns the absolute path, the duration and any remarks from Sound. You cannot hear the clip, so leave judging the sound to the user.",
     ].join(" "),
     schema,
     async execute(input, directory, signal) {
